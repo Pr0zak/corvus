@@ -68,6 +68,12 @@ func (s *Store) BanByIP(ctx context.Context, ip string) (*IPBan, error) {
 // UpsertBan creates or renews the ban for b.IP (one row per IP; offenses carried over).
 func (s *Store) UpsertBan(ctx context.Context, b *IPBan) error {
 	t := now()
+	// Stored in UTC like every other time: SQLite keeps the text, and ActiveBans compares
+	// it with a UTC time, so an expiry in another zone would compare wrongly.
+	if b.ExpiresAt != nil {
+		exp := b.ExpiresAt.UTC()
+		b.ExpiresAt = &exp
+	}
 	old, err := s.BanByIP(ctx, b.IP)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
