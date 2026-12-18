@@ -315,8 +315,11 @@ func (s *Server) npmApply(w http.ResponseWriter, r *http.Request) {
 				Websocket: h.Websocket, HTTP2: h.HTTP2, BlockExploits: h.BlockExploits, Enabled: h.Enabled, AdvancedConfig: h.AdvancedConfig, ClientIP: "direct",
 				SecurityHeaders: "off", // NPM has no security header presets
 				Gzip:            true,  // NPM compresses text responses (its client_max_body_size stays in the advanced configuration)
-				Locations:       h.CustomLocations}
-			if !strings.Contains(h.AdvancedConfig, "client_max_body_size") {
+				Locations:       h.CustomLocations, UpstreamTimeoutS: h.UpstreamTimeoutS}
+			if h.MaxUploadMB != nil {
+				// the advanced configuration was not imported; it set its own limit
+				xh.MaxUploadMB = h.MaxUploadMB
+			} else if !strings.Contains(h.AdvancedConfig, "client_max_body_size") {
 				// NPM's bundled nginx.conf sets "client_max_body_size 2000m" for every host;
 				// keep that limit rather than Corvus's 100 MB default.
 				mb := 2000

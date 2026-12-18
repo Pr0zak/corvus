@@ -311,6 +311,80 @@ INSERT INTO proxy_host VALUES (1, '["a.example.com"]', 'http', 'a', 80, 0, 2, 1,
 	}
 }
 
+// A host whose advanced configuration is not imported (it uses an NPM include) keeps the
+// upload limit and upstream timeout that configuration set, as Corvus host settings.
+func TestZZNPMApplyKeepsLimitsOfDroppedConfig(t *testing.T) {
+	e := newFullEnv(t)
+	root := t.TempDir()
+	zaNPMData(t, root, `
+INSERT INTO proxy_host VALUES (1, '["files.example.com"]', 'http', 'f', 80, 0, 0, 0, 0, 0, 0, 1,
+  'client_max_body_size 0;
+proxy_read_timeout 3600s;
+location /s/ {
+    proxy_read_timeout 5s;
+    include /etc/nginx/conf.d/include/proxy.conf;
+}', '[]', 0);
+INSERT INTO proxy_host VALUES (2, '["app.example.com"]', 'http', 'a', 80, 0, 0, 0, 0, 0, 0, 1,
+  'client_max_body_size 64m; proxy_send_timeout 5m; proxy_read_timeout 120; include /data/nginx/custom/extra.conf;', '[]', 0);
+INSERT INTO proxy_host VALUES (3, '["plain.example.com"]', 'http', 'p', 80, 0, 0, 0, 0, 0, 0, 1,
+  'proxy_set_header X-Real-IP $server;', '[]', 0);
+INSERT INTO proxy_host VALUES (4, '["ws.example.com"]', 'http', 'w', 80, 0, 0, 0, 0, 1, 0, 1,
+  'location / { client_max_body_size 8m; proxy_read_timeout 7200s; proxy_pass $forward_scheme://$server:$port; }', '[]', 0);
+`)
+	e.s.NPMImportDir = root
+	code, m := e.call("POST", "/api/import/npm/preview", map[string]any{})
+	if code != 200 {
+		t.Fatalf("preview: %d %v", code, m)
+	}
+	warnings := map[string]string{}
+	fields := map[string]string{}
+	for _, h := range m["proxy_hosts"].([]any) {
+		h := h.(map[string]any)
+		fields[h["domains"].([]any)[0].(string)] = fmt.Sprintf("%v %v", h["max_upload_mb"], h["upstream_timeout_s"])
+		w, _ := h["warnings"].([]any)
+		if len(w) != 1 {
+			t.Fatalf("preview warnings for %v: %v", h["domains"], w)
+		}
+		warnings[h["domains"].([]any)[0].(string)] = w[0].(string)
+	}
+	if !strings.HasSuffix(warnings["files.example.com"], "its upload size limit (unlimited) and upstream timeout (3600 s) were kept as host settings") ||
+		!strings.HasSuffix(warnings["app.example.com"], "its upload size limit (64 MB) and upstream timeout (300 s) were kept as host settings") ||
+		!strings.HasSuffix(warnings["plain.example.com"], "was not imported") ||
+		!strings.HasSuffix(warnings["ws.example.com"], "its upload size limit (8 MB) and upstream timeout (7200 s) were kept as host settings") {
+		t.Fatalf("preview warnings: %v", warnings)
+	}
+	// an unlimited upload (0) is sent, not left out
+	if fields["files.example.com"] != "0 3600" || fields["app.example.com"] != "64 300" || fields["plain.example.com"] != "<nil> <nil>" {
+		t.Fatalf("preview fields: %v", fields)
+	}
+	if code, m := e.call("POST", "/api/import/npm/apply", map[string]any{}); code != 200 {
+		t.Fatalf("apply: %d %v", code, m)
+	}
+	hosts, _ := e.s.Store.ListProxyHosts(context.Background())
+	got := map[string]string{}
+	for _, h := range hosts {
+		v := func(p *int) string {
+			if p == nil {
+				return "nil"
+			}
+			return fmt.Sprint(*p)
+		}
+		got[h.Domains[0]] = fmt.Sprintf("upload=%s timeout=%s advanced=%q", v(h.MaxUploadMB), v(h.UpstreamTimeoutS), h.AdvancedConfig)
+	}
+	want := map[string]string{
+		"files.example.com": `upload=0 timeout=3600 advanced=""`,
+		"app.example.com":   `upload=64 timeout=300 advanced=""`,
+		// nothing to keep: NPM's global 2000 MB limit, Corvus's default timeout
+		"plain.example.com": `upload=2000 timeout=nil advanced=""`,
+		"ws.example.com":    `upload=8 timeout=7200 advanced=""`,
+	}
+	for d, w := range want {
+		if got[d] != w {
+			t.Errorf("%s: %s, want %s", d, got[d], w)
+		}
+	}
+}
+
 func TestZZNPMNames(t *testing.T) {
 	if got := npmPolicyName("  ...", 7); got != "npm-list-7" {
 		t.Errorf("empty name: %q", got)

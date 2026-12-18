@@ -12,8 +12,9 @@ description: "Import proxy hosts, redirection hosts, streams, certificates and a
 
 It only **reads** NPM's files and database. NPM is not changed, so you can go back at any time.
 
-Not imported: 404 hosts, and advanced configuration that uses NPM-specific variables. The preview
-lists everything that will be skipped. A host protected by an access list is only imported together
+Not imported: 404 hosts, and advanced configuration that uses NPM-specific variables (its upload
+size limit and upstream timeout can be kept, see *Uploads and timeouts from advanced configuration that is not imported*
+below). The preview lists everything that will be skipped. A host protected by an access list is only imported together
 with that list, so it is never published without its protection; a host whose certificate is not
 imported comes over without HTTPS and is listed in the report.
 
@@ -117,6 +118,14 @@ Imported items are deployed right away.
   (see [Streams](../proxy/streams.md)).
 - **Uploads:** imported proxy hosts get a 2000 MB **Maximum upload size**, like NPM, unless their
   advanced configuration sets `client_max_body_size` itself.
+- **Uploads and timeouts from advanced configuration that is not imported:**
+  when a proxy host's advanced configuration uses NPM-specific variables or includes, it is not
+  imported, but the `client_max_body_size`, `proxy_read_timeout` and `proxy_send_timeout` it sets
+  at its own level or in a `location /` block are read. The size becomes the host's **Maximum
+  upload size**. Corvus has one **Upstream timeout** for reading and sending: it is set to the
+  longer of the two NPM timeouts (one not set counts as nginx's 60 s) when that is longer than what
+  Corvus uses anyway (60 s, or 1 hour with WebSocket support). Values that are not valid nginx syntax
+  or are outside Corvus's limits are not kept.
 - **Own locations:** in NPM, the locations in a host's advanced configuration (including its own
   `location /`) did not get its access list. In Corvus the host's password protection, rate limit and
   access queue also apply to them (see the advanced nginx config in

@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"corvus/control/internal/validate"
 
 	_ "modernc.org/sqlite"
 )
@@ -231,5 +234,149 @@ func TestReadExplainsMissingDatabase(t *testing.T) {
 	_, err = Read(context.Background(), Source{DataDir: filepath.Join(dir, "missing")})
 	if err == nil || !strings.Contains(err.Error(), "not accessible") {
 		t.Fatalf("missing data dir: got %v", err)
+	}
+}
+
+func TestKeptLimits(t *testing.T) {
+	ptr := func(p *int) string {
+		if p == nil {
+			return "nil"
+		}
+		return strconv.Itoa(*p)
+	}
+	for _, c := range []struct {
+		cfg             string
+		ws              bool
+		upload, timeout string
+	}{
+		{"client_max_body_size 64m; proxy_read_timeout 300s;", false, "64", "300"},
+		{"client_max_body_size 0;", false, "0", "nil"},
+		{"client_max_body_size 512k;", false, "1", "nil"},    // rounded up to whole MB
+		{"client_max_body_size 1G;", false, "1024", "nil"},   // upper-case suffix
+		{"client_max_body_size 1048577;", false, "2", "nil"}, // bytes
+		{"client_max_body_size 1048576m;", false, "1048576", "nil"},
+		{"client_max_body_size 1048577m;", false, "nil", "nil"}, // above Corvus's limit
+		{"client_max_body_size 99999999999999999999g;", false, "nil", "nil"},
+		{"client_max_body_size -0;", false, "nil", "nil"}, // nginx accepts digits only
+		{"client_max_body_size +10m;", false, "nil", "nil"},
+		{"client_max_body_size m;", false, "nil", "nil"},
+		{"client_max_body_size 10x;", false, "nil", "nil"},
+		// one timeout for both: the longer effective one, a missing one being nginx's 60 s
+		{"proxy_read_timeout 120; proxy_send_timeout 1h30m;", false, "nil", "5400"},
+		{"proxy_read_timeout '1h 30m';", false, "nil", "5400"}, // nginx allows spaces between parts
+		{"proxy_send_timeout 15s;", false, "nil", "nil"},       // read stays nginx's 60 s: nothing longer to keep
+		{"proxy_read_timeout 61500ms;", false, "nil", "62"},    // rounded up
+		{"proxy_read_timeout 1d;", false, "nil", "86400"},
+		{"proxy_read_timeout 86401s;", false, "nil", "nil"},                      // above Corvus's limit
+		{"proxy_read_timeout 2d; proxy_send_timeout 300s;", false, "nil", "nil"}, // never keep a shorter one
+		{"proxy_read_timeout 30s1m;", false, "nil", "nil"},                       // units must go from large to small
+		{"proxy_read_timeout 1s1s;", false, "nil", "nil"},
+		{"proxy_read_timeout 1m30;", false, "nil", "nil"},
+		{"proxy_read_timeout off;", false, "nil", "nil"},
+		{"proxy_read_timeout 300s;", true, "nil", "nil"},   // a WebSocket host has an hour already
+		{"proxy_read_timeout 7200s;", true, "nil", "7200"}, // longer than that is kept
+		{"location / { client_max_body_size 5m; proxy_read_timeout 900s; proxy_pass $forward_scheme://$server:$port; }", false, "5", "900"},
+		{"client_max_body_size 1m; location / { client_max_body_size 0; }", false, "0", "nil"},    // location / wins
+		{"location /s/ { client_max_body_size 5m; proxy_read_timeout 9s; }", false, "nil", "nil"}, // other locations: not the host's
+		{"location = / { client_max_body_size 5m; }", false, "nil", "nil"},
+		{"# client_max_body_size 5m;\ninclude /etc/nginx/x.conf;", false, "nil", "nil"}, // comment
+		{"client_max_body_size 5m; location / {", false, "5", "nil"},                    // syntax error after it
+	} {
+		def := 60
+		if c.ws {
+			def = 3600
+		}
+		u, to := keptLimits(c.cfg, def)
+		if ptr(u) != c.upload || ptr(to) != c.timeout {
+			t.Errorf("%q (ws %v): upload %s timeout %s, want %s %s", c.cfg, c.ws, ptr(u), ptr(to), c.upload, c.timeout)
+		}
+	}
+	for _, v := range []string{"", " ", "s", "1x", "1h1h", "999999999999999999999d", "1y", "300 ", " 300s", "\t300s"} {
+		if s, ok := nginxSeconds(v); ok {
+			t.Errorf("nginxSeconds(%q) = %d, want not ok", v, s)
+		}
+	}
+	if _, ok := nginxSizeMB(""); ok {
+		t.Error(`nginxSizeMB("") ok`)
+	}
+}
+
+// FuzzKeptLimits checks that no advanced configuration makes the readers panic or keep a
+// value outside Corvus's limits.
+func FuzzKeptLimits(f *testing.F) {
+	for _, s := range []string{"client_max_body_size 64m; proxy_read_timeout 1h 30m;", "location / { proxy_send_timeout 2d; }",
+		"client_max_body_size 99999999999999999999g;", "proxy_read_timeout 999999999d999999999h;"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, cfg string) {
+		u, to := keptLimits(cfg, 60)
+		if u != nil && (*u < 0 || *u > validate.MaxUploadMB) {
+			t.Fatalf("upload %d out of range for %q", *u, cfg)
+		}
+		if to != nil && (*to <= 60 || *to > validate.MaxUpstreamTimeoutS) {
+			t.Fatalf("timeout %d out of range for %q", *to, cfg)
+		}
+		if s, ok := nginxSeconds(cfg); ok && (s < 0 || s > validate.MaxUpstreamTimeoutS) {
+			t.Fatalf("nginxSeconds(%q) = %d", cfg, s)
+		}
+		if mb, ok := nginxSizeMB(cfg); ok && (mb < 0 || mb > validate.MaxUploadMB) {
+			t.Fatalf("nginxSizeMB(%q) = %d", cfg, mb)
+		}
+	})
+}
+
+// Read keeps the limits of a proxy host's advanced configuration that it does not import,
+// with the WebSocket host's longer default in mind, and says so in the host's warning.
+func TestReadKeepsLimitsOfDroppedConfig(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	os.MkdirAll(data, 0o755)
+	db, err := sql.Open("sqlite", filepath.Join(data, "database.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(npmSchema + `
+INSERT INTO proxy_host VALUES (10, '["up.example.com"]', 'http', 'u', 80, 0, 0, 0, 0, 0, 0, 1,
+  'location / { client_max_body_size 0; proxy_read_timeout 3600s; include /etc/nginx/conf.d/include/proxy.conf; }', '[]', 0);
+INSERT INTO proxy_host VALUES (11, '["ws.example.com"]', 'http', 'w', 80, 0, 0, 0, 0, 1, 0, 1,
+  'proxy_read_timeout 600s; proxy_pass $forward_scheme://$server:$port;', '[]', 0);
+`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	snap, err := Read(context.Background(), Source{DataDir: data, LetsEncryptDir: filepath.Join(data, "le")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int64]Host{}
+	for _, h := range snap.ProxyHosts {
+		got[h.NPMID] = h
+	}
+	up, ws := got[10], got[11]
+	if up.AdvancedConfig != "" || up.MaxUploadMB == nil || *up.MaxUploadMB != 0 || up.UpstreamTimeoutS == nil || *up.UpstreamTimeoutS != 3600 ||
+		len(up.Warnings) != 1 || !strings.HasSuffix(up.Warnings[0], "its upload size limit (unlimited) and upstream timeout (3600 s) were kept as host settings") {
+		t.Fatalf("location / host: %+v", up)
+	}
+	// 600 s is shorter than the hour a WebSocket host gets in Corvus: nothing to keep
+	if ws.AdvancedConfig != "" || ws.MaxUploadMB != nil || ws.UpstreamTimeoutS != nil ||
+		len(ws.Warnings) != 1 || !strings.HasSuffix(ws.Warnings[0], "was not imported") {
+		t.Fatalf("WebSocket host: %+v", ws)
+	}
+}
+
+func TestDroppedAdvancedWarning(t *testing.T) {
+	zero, mb, sec := 0, 64, 300
+	const base = "advanced configuration references NPM-specific variables/includes and was not imported"
+	for _, c := range []struct {
+		upload, timeout *int
+		want            string
+	}{
+		{nil, nil, base},
+		{&zero, nil, base + "; its upload size limit (unlimited) was kept as a host setting"},
+		{&mb, &sec, base + "; its upload size limit (64 MB) and upstream timeout (300 s) were kept as host settings"},
+		{nil, &sec, base + "; its upstream timeout (300 s) was kept as a host setting"},
+	} {
+		if got := droppedAdvancedWarning(c.upload, c.timeout); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
+		}
 	}
 }

@@ -59,7 +59,11 @@ type Host struct {
 	BlockExploits  bool     `json:"block_exploits"`
 	Enabled        bool     `json:"enabled"`
 	AdvancedConfig string   `json:"-"`
-	Locations      int      `json:"locations"` // custom locations in NPM
+	// MaxUploadMB and UpstreamTimeoutS are taken from advanced configuration that is not
+	// imported, so the host keeps its upload limit and timeout (nil = not set there).
+	MaxUploadMB      *int `json:"max_upload_mb,omitempty"`
+	UpstreamTimeoutS *int `json:"upstream_timeout_s,omitempty"`
+	Locations        int  `json:"locations"` // custom locations in NPM
 	// CustomLocations are the NPM custom locations that are imported.
 	CustomLocations []store.Location `json:"custom_locations"`
 	Conflict        string           `json:"conflict,omitempty"`
@@ -146,6 +150,197 @@ type Snapshot struct {
 
 // npmRefs detects advanced config that depends on NPM-specific variables or includes.
 var npmRefs = regexp.MustCompile(`\$(server|port|forward_scheme|hsts_header|x_forwarded_proto)\b|include\s+/(etc/nginx|data)/`)
+
+// droppedAdvancedWarning explains that a host's advanced configuration was not imported, and
+// which of its settings were kept as Corvus host settings.
+func droppedAdvancedWarning(uploadMB, timeoutS *int) string {
+	w := "advanced configuration references NPM-specific variables/includes and was not imported"
+	var kept []string
+	if uploadMB != nil {
+		if *uploadMB == 0 {
+			kept = append(kept, "upload size limit (unlimited)")
+		} else {
+			kept = append(kept, fmt.Sprintf("upload size limit (%d MB)", *uploadMB))
+		}
+	}
+	if timeoutS != nil {
+		kept = append(kept, fmt.Sprintf("upstream timeout (%d s)", *timeoutS))
+	}
+	switch len(kept) {
+	case 1:
+		w += "; its " + kept[0] + " was kept as a host setting"
+	case 2:
+		w += "; its " + kept[0] + " and " + kept[1] + " were kept as host settings"
+	}
+	return w
+}
+
+// keptLimits reads client_max_body_size, proxy_read_timeout and proxy_send_timeout from an
+// advanced configuration that is not imported, so the host keeps what they set: Corvus has
+// its own host settings for both. It reads the snippet's own level and a "location /" block
+// at that level (NPM configurations that replace the proxied location set them there); a
+// value in "location /" wins, as it does in nginx for every request it handles.
+//
+// Corvus has one timeout for reading and sending. It is the longer of the two effective
+// NPM timeouts (a timeout not written is nginx's 60 s), so neither gets shorter, and it is
+// kept only when it is longer than defaultTimeoutS, the timeout Corvus would use anyway. A
+// value that is not valid nginx syntax or is outside Corvus's limits keeps nothing for that
+// setting.
+func keptLimits(cfg string, defaultTimeoutS int) (uploadMB, timeoutS *int) {
+	type vals struct{ size, read, send string }
+	var top, root vals
+	inRoot := false
+	_ = validate.AdvancedStatements(cfg, func(t []string, depth int, block bool) error {
+		if block {
+			if depth == 0 {
+				inRoot = len(t) == 2 && t[0] == "location" && t[1] == "/"
+			}
+			return nil
+		}
+		var v *vals
+		switch {
+		case depth == 0:
+			v = &top
+		case depth == 1 && inRoot:
+			v = &root
+		default:
+			return nil
+		}
+		if len(t) != 2 {
+			return nil
+		}
+		switch t[0] {
+		case "client_max_body_size":
+			v.size = t[1]
+		case "proxy_read_timeout":
+			v.read = t[1]
+		case "proxy_send_timeout":
+			v.send = t[1]
+		}
+		return nil
+	})
+	pick := func(r, t string) string {
+		if r != "" {
+			return r
+		}
+		return t
+	}
+	if size := pick(root.size, top.size); size != "" {
+		if mb, ok := nginxSizeMB(size); ok {
+			uploadMB = &mb
+		}
+	}
+	read, send := pick(root.read, top.read), pick(root.send, top.send)
+	if read == "" && send == "" {
+		return uploadMB, nil
+	}
+	longest := 60 // nginx's default for a timeout that is not written
+	for _, v := range []string{read, send} {
+		if v == "" {
+			continue
+		}
+		s, ok := nginxSeconds(v)
+		if !ok {
+			return uploadMB, nil
+		}
+		longest = max(longest, s)
+	}
+	if longest > defaultTimeoutS {
+		timeoutS = &longest
+	}
+	return uploadMB, timeoutS
+}
+
+// nginxSizeMB converts an nginx size ("0", "512k", "64m", "1G", "1048576") to whole
+// megabytes, rounded up; 0 stays 0 (no limit). Like nginx it accepts only digits with an
+// optional k, m or g; ok is false for anything else and for sizes above validate.MaxUploadMB.
+func nginxSizeMB(v string) (int, bool) {
+	shift := 0
+	if v != "" {
+		switch v[len(v)-1] {
+		case 'k', 'K':
+			shift, v = 10, v[:len(v)-1]
+		case 'm', 'M':
+			shift, v = 20, v[:len(v)-1]
+		case 'g', 'G':
+			shift, v = 30, v[:len(v)-1]
+		}
+	}
+	const maxBytes = int64(validate.MaxUploadMB) << 20
+	if v == "" {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(v[i]-'0')
+		if n<<shift > maxBytes {
+			return 0, false
+		}
+	}
+	return int((n<<shift + 1<<20 - 1) >> 20), true
+}
+
+// nginxSeconds converts an nginx time to whole seconds, rounded up, following nginx's
+// grammar: a plain number of seconds, or numbers with units (y M w d h m s ms) from the
+// largest unit to the smallest, each unit at most once, optionally separated by spaces
+// ("300", "5m", "1h30m", "1h 30m", "500ms"). ok is false for anything else and for times
+// above validate.MaxUpstreamTimeoutS.
+func nginxSeconds(v string) (int, bool) {
+	units := []struct {
+		name string
+		ms   int64
+	}{{"y", 365 * 86400e3}, {"M", 30 * 86400e3}, {"w", 7 * 86400e3}, {"d", 86400e3}, {"h", 3600e3}, {"m", 60e3}, {"s", 1e3}, {"ms", 1}}
+	const maxMS = int64(validate.MaxUpstreamTimeoutS) * 1000
+	if v == "" {
+		return 0, false
+	}
+	if n, err := strconv.ParseUint(v, 10, 32); err == nil && v[0] >= '0' && v[0] <= '9' {
+		if n > uint64(validate.MaxUpstreamTimeoutS) {
+			return 0, false
+		}
+		return int(n), true // a plain number is seconds
+	}
+	var total int64
+	next := 0 // index of the largest unit still allowed
+	for v != "" {
+		i := 0
+		var n int64
+		for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+			n = n*10 + int64(v[i]-'0')
+			if n > maxMS {
+				return 0, false
+			}
+			i++
+		}
+		if i == 0 {
+			return 0, false
+		}
+		v = v[i:]
+		u := -1
+		for k := len(units) - 1; k >= next; k-- { // "ms" before "m"
+			if strings.HasPrefix(v, units[k].name) {
+				u = k
+				break
+			}
+		}
+		if u < 0 {
+			return 0, false
+		}
+		v = strings.TrimLeft(v[len(units[u].name):], " ")
+		next = u + 1
+		if n > maxMS/units[u].ms {
+			return 0, false
+		}
+		total += n * units[u].ms
+		if total > maxMS {
+			return 0, false
+		}
+	}
+	return int((total + 999) / 1000), true
+}
 
 // Read loads the NPM installation. Only rows with is_deleted = 0 are considered.
 func Read(ctx context.Context, src Source) (*Snapshot, error) {
@@ -283,7 +478,12 @@ func Read(ctx context.Context, src Source) (*Snapshot, error) {
 		h.SSLForced, h.BlockExploits, h.Websocket, h.HTTP2, h.Enabled = ssl == 1, blk == 1, ws == 1, h2 == 1, en == 1
 		h.Forward = fmt.Sprintf("%s://%s:%d", h.ForwardScheme, h.ForwardHost, h.ForwardPort)
 		if strings.TrimSpace(h.AdvancedConfig) != "" && npmRefs.MatchString(h.AdvancedConfig) {
-			h.Warnings = append(h.Warnings, "advanced configuration references NPM-specific variables/includes and was not imported")
+			defaultTimeoutS := 60 // nginx's default; WebSocket hosts get an hour in Corvus
+			if h.Websocket {
+				defaultTimeoutS = 3600
+			}
+			h.MaxUploadMB, h.UpstreamTimeoutS = keptLimits(h.AdvancedConfig, defaultTimeoutS)
+			h.Warnings = append(h.Warnings, droppedAdvancedWarning(h.MaxUploadMB, h.UpstreamTimeoutS))
 			h.AdvancedConfig = ""
 		}
 		if strings.Contains(h.ForwardHost, "/") {
