@@ -18,8 +18,10 @@ serves, and it gets the primary's settings again on the next copy.
     Debian 13 containers (LXC) on two Proxmox VE nodes, with Docker CE 29 and keepalived
     2.3.3. Stopping the primary's container moved the virtual IP in under 4 seconds (3 failed
     requests at one request every 0.2 seconds); starting it again moved the address back with
-    no failed request. A copy whose apply failed was applied on the next run. What follows is
-    what those runs showed.
+    no failed request. A failed copy step and a failed apply were both applied on the next run,
+    the standby kept running after a failed apply, a sync while the standby held the virtual IP
+    copied nothing, and the standby's alert channels stayed off. What follows is what those runs
+    showed.
 
 ## What you need { #what-you-need }
 
@@ -157,8 +159,8 @@ and everything else in `data/` except `history/` (traffic statistics and request
 per machine) and `run/`. That includes:
 
 - `secrets/`: the data key that decrypts the secrets in the database (MFA, DNS credentials,
-  SSO and alert channels), and the keys for sessions, the access queue and Valkey. Without the
-  data key the standby cannot read those secrets,
+  SSO and alert channels), the access queue key and the Valkey password. Without the data key
+  the standby cannot read those secrets. Console sessions are in the database,
 - `certs/` and `rules/`,
 - `nginx/` and `lists/`: the configuration versions the database names, and the IP list files
   they refer to,
@@ -168,19 +170,25 @@ The copy arrives in `/opt/corvus/incoming` on the standby while its Corvus keeps
 is only applied while Corvus is stopped there, so the database, secrets and configuration
 always match. The standby is not serving at that moment, so nobody notices.
 
-**On the standby**, save as `/usr/local/sbin/corvus-ha-apply` (executable). The container's
-entrypoint gives the files back to Corvus's user when it starts.
+**On the standby**, install `rsync` and `sqlite3` and save as `/usr/local/sbin/corvus-ha-apply`
+(executable). It starts Corvus again even when a step fails, and turns the standby's alert
+channels off after every copy, so alerts are not sent twice (this is the one place the guide
+writes to Corvus's database; the table is `alert_channels`). The container's entrypoint gives
+the files back to Corvus's user when it starts.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 cd /opt/corvus
+# start Corvus again however this ends, so a failed step does not leave the standby down
+trap 'docker compose up -d >/dev/null' EXIT
 docker compose stop -t 20 corvus >/dev/null
 rsync -a --numeric-ids --delete --exclude=/history/ --exclude=/run/ --exclude='/corvus.db*' incoming/ data/
 cp incoming/corvus.db data/corvus.db.new
+# no second copy of the primary's alerts (the copy turns the channels back on)
+sqlite3 data/corvus.db.new "UPDATE alert_channels SET enabled = 0"
 rm -f data/corvus.db-wal data/corvus.db-shm
 mv -f data/corvus.db.new data/corvus.db
-docker compose up -d >/dev/null
 ```
 
 **On the primary**, install `rsync` and `sqlite3`, make an SSH key for the copy and trust the
@@ -192,15 +200,22 @@ ssh-keyscan -t ed25519 192.168.1.12 >> /root/.ssh/known_hosts
 ```
 
 Add the public key (`/root/.ssh/corvus-ha.pub`) to the standby's `/root/.ssh/authorized_keys`
-with `from="192.168.1.11" ` in front, and install `rsync` there too. Then save as
+with `from="192.168.1.11" ` in front. Then save as
 `/usr/local/sbin/corvus-ha-sync` (executable):
 
 ```bash
 #!/bin/bash
 set -euo pipefail
-PEER=192.168.1.12 OWN_IP=192.168.1.11 D=/opt/corvus/data
+PEER=192.168.1.12 OWN_IP=192.168.1.11 VIP=192.168.1.10 DEV=eth0 D=/opt/corvus/data
 # BindAddress: while this machine holds the virtual IP, SSH would otherwise use it as source.
 SSH=(ssh -i /root/.ssh/corvus-ha -o BindAddress="$OWN_IP" -o BatchMode=yes -o ConnectTimeout=10)
+
+# Copy only from a healthy primary that holds the virtual IP: a copy restarts the standby,
+# which must not happen while the standby is the one serving.
+if ! /usr/local/sbin/corvus-ha-check || ! ip -4 -o addr show dev "$DEV" | grep -q " $VIP/"; then
+    echo "not the healthy master: nothing copied" >&2
+    exit 1
+fi
 
 install -d -m 700 /run/corvus-ha
 rm -f /run/corvus-ha/corvus.db
@@ -211,12 +226,12 @@ rs() { rsync -a --numeric-ids --itemize-changes -e "${SSH[*]}" "$@"; }
 # is applied on the next run.
 PENDING=/var/lib/corvus-ha/apply-pending
 install -d /var/lib/corvus-ha
+# each step exits on failure: errexit does not apply inside a tested $(...)
 if ! changed=$(
-    set -e
     rs --delete --exclude=/history/ --exclude=/run/ --exclude='/corvus.db*' \
-       --exclude='/restore-*' "$D/" "root@$PEER:/opt/corvus/incoming/"
+       --exclude='/restore-*' "$D/" "root@$PEER:/opt/corvus/incoming/" || exit 1
     # compare content, not times: each snapshot is a new file
-    rs -c --no-times /run/corvus-ha/corvus.db "root@$PEER:/opt/corvus/incoming/corvus.db"
+    rs -c --no-times /run/corvus-ha/corvus.db "root@$PEER:/opt/corvus/incoming/corvus.db" || exit 1
 ); then
     touch "$PENDING"   # part of the copy may have arrived
     exit 1
@@ -282,9 +297,15 @@ passes.
 - **Upgrade both.** Use the same image tag on both machines. The database is migrated by
   whichever version opens it, so do not let a newer primary's database reach an older
   standby: stop the timer while you upgrade.
-- **Certificates renew on both.** Each Corvus renews its Let's Encrypt certificates; the
-  standby's renewals are replaced by the primary's on the next copy. With DNS-01 both use the
-  same DNS credentials.
+- **Certificates renew on both, and on the standby that can fail.** Each Corvus starts its own
+  Let's Encrypt renewals. With HTTP-01 the challenge token is only in the memory of the instance
+  that placed the order, and Let's Encrypt reaches the primary through the virtual IP, so a renewal
+  started on the standby fails (with its alert channels off, nobody is told). With DNS-01 the
+  standby can get a second, duplicate certificate. Either way the primary's certificate replaces
+  the standby's on the next copy.
+- **The standby restarts more often than settings change.** Hourly IP list checks and console
+  sign-ins change the database too, so each such change restarts the standby on the next copy.
+  It is not serving then, but for those seconds it could not take over.
 - **What each machine keeps to itself.** IP bans are in the database and are copied with it,
   but a ban made in the minutes before a failover may not be. Ban counters that have not led to
   a ban yet, the access queue, live traffic, traffic statistics and request logs are not copied:

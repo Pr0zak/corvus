@@ -17,7 +17,9 @@ Corvus를 준비해 두고, 첫 번째가 멈추면 트래픽을 그쪽으로 �
     **Corvus 1.10.16**으로 2026-12-18에, Proxmox VE 노드 두 대의 비특권 Debian 13
     컨테이너(LXC)에서 Docker CE 29와 keepalived 2.3.3으로 시험했습니다. 주 서버 컨테이너를
     멈추자 4초 안에 가상 IP가 넘어갔고(0.2초마다 보낸 요청 중 3개 실패), 다시 켜자 실패한
-    요청 없이 주소가 돌아왔습니다. 적용에 실패한 복사본은 다음 실행 때 적용되었습니다. 아래
+    요청 없이 주소가 돌아왔습니다. 복사 단계가 실패한 경우와 적용이 실패한 경우 모두 다음 실행
+    때 적용되었고, 적용이 실패해도 대기 서버는 계속 실행되었으며, 대기 서버가 가상 IP를 가진
+    동안에는 아무것도 복사하지 않았고, 대기 서버의 알림 채널은 꺼진 채로 유지되었습니다. 아래
     내용은 그 실행에서 확인한 것입니다.
 
 ## 필요한 것 { #what-you-need }
@@ -155,8 +157,8 @@ Corvus에 필요한 것은 모두 `./data`에 있습니다([백업과 복원](..
 모두 들어갑니다. 다음이 포함됩니다.
 
 - `secrets/`: 데이터베이스의 비밀 값(MFA, DNS 인증 정보, SSO, 알림 채널)을 복호화하는 데이터
-  키와, 세션, 접속 대기열, Valkey용 키. 데이터 키가 없으면 대기 서버가 이 비밀 값을 읽지
-  못합니다
+  키, 접속 대기열 키, Valkey 비밀번호. 데이터 키가 없으면 대기 서버가 이 비밀 값을 읽지
+  못합니다. 콘솔 세션은 데이터베이스에 있습니다
 - `certs/`와 `rules/`
 - `nginx/`와 `lists/`: 데이터베이스가 가리키는 설정 버전과, 그 설정이 참조하는 IP 목록 파일
 - `geoip/`
@@ -165,19 +167,25 @@ Corvus에 필요한 것은 모두 `./data`에 있습니다([백업과 복원](..
 Corvus를 멈춘 동안에만 적용됩니다. 그래서 데이터베이스, 비밀 키, 설정이 항상 서로 맞습니다.
 그때 대기 서버는 서비스하지 않으므로 아무도 알아채지 못합니다.
 
-**대기 서버에서** `/usr/local/sbin/corvus-ha-apply`로 저장합니다(실행 권한). 컨테이너의
-entrypoint가 시작할 때 파일 소유자를 Corvus 사용자로 돌려놓습니다.
+**대기 서버에서** `rsync`와 `sqlite3`를 설치하고 `/usr/local/sbin/corvus-ha-apply`로
+저장합니다(실행 권한). 어느 단계가 실패해도 Corvus를 다시 시작하고, 알림이 두 번 가지 않도록
+복사할 때마다 대기 서버의 알림 채널을 끕니다(이 가이드에서 Corvus 데이터베이스에 직접 쓰는 곳은
+여기 하나이며, 테이블은 `alert_channels`입니다). 컨테이너의 entrypoint가 시작할 때 파일 소유자를
+Corvus 사용자로 돌려놓습니다.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 cd /opt/corvus
+# start Corvus again however this ends, so a failed step does not leave the standby down
+trap 'docker compose up -d >/dev/null' EXIT
 docker compose stop -t 20 corvus >/dev/null
 rsync -a --numeric-ids --delete --exclude=/history/ --exclude=/run/ --exclude='/corvus.db*' incoming/ data/
 cp incoming/corvus.db data/corvus.db.new
+# no second copy of the primary's alerts (the copy turns the channels back on)
+sqlite3 data/corvus.db.new "UPDATE alert_channels SET enabled = 0"
 rm -f data/corvus.db-wal data/corvus.db-shm
 mv -f data/corvus.db.new data/corvus.db
-docker compose up -d >/dev/null
 ```
 
 **주 서버에서** `rsync`와 `sqlite3`를 설치하고, 복사용 SSH 키를 만들고 대기 서버의 호스트 키를
@@ -189,15 +197,22 @@ ssh-keyscan -t ed25519 192.168.1.12 >> /root/.ssh/known_hosts
 ```
 
 공개 키(`/root/.ssh/corvus-ha.pub`)를 대기 서버의 `/root/.ssh/authorized_keys`에
-`from="192.168.1.11" `을 앞에 붙여 추가하고, 대기 서버에도 `rsync`를 설치합니다. 그런 다음
+`from="192.168.1.11" `을 앞에 붙여 추가합니다. 그런 다음
 `/usr/local/sbin/corvus-ha-sync`로 저장합니다(실행 권한).
 
 ```bash
 #!/bin/bash
 set -euo pipefail
-PEER=192.168.1.12 OWN_IP=192.168.1.11 D=/opt/corvus/data
+PEER=192.168.1.12 OWN_IP=192.168.1.11 VIP=192.168.1.10 DEV=eth0 D=/opt/corvus/data
 # BindAddress: while this machine holds the virtual IP, SSH would otherwise use it as source.
 SSH=(ssh -i /root/.ssh/corvus-ha -o BindAddress="$OWN_IP" -o BatchMode=yes -o ConnectTimeout=10)
+
+# Copy only from a healthy primary that holds the virtual IP: a copy restarts the standby,
+# which must not happen while the standby is the one serving.
+if ! /usr/local/sbin/corvus-ha-check || ! ip -4 -o addr show dev "$DEV" | grep -q " $VIP/"; then
+    echo "not the healthy master: nothing copied" >&2
+    exit 1
+fi
 
 install -d -m 700 /run/corvus-ha
 rm -f /run/corvus-ha/corvus.db
@@ -208,12 +223,12 @@ rs() { rsync -a --numeric-ids --itemize-changes -e "${SSH[*]}" "$@"; }
 # is applied on the next run.
 PENDING=/var/lib/corvus-ha/apply-pending
 install -d /var/lib/corvus-ha
+# each step exits on failure: errexit does not apply inside a tested $(...)
 if ! changed=$(
-    set -e
     rs --delete --exclude=/history/ --exclude=/run/ --exclude='/corvus.db*' \
-       --exclude='/restore-*' "$D/" "root@$PEER:/opt/corvus/incoming/"
+       --exclude='/restore-*' "$D/" "root@$PEER:/opt/corvus/incoming/" || exit 1
     # compare content, not times: each snapshot is a new file
-    rs -c --no-times /run/corvus-ha/corvus.db "root@$PEER:/opt/corvus/incoming/corvus.db"
+    rs -c --no-times /run/corvus-ha/corvus.db "root@$PEER:/opt/corvus/incoming/corvus.db" || exit 1
 ); then
     touch "$PENDING"   # part of the copy may have arrived
     exit 1
@@ -277,9 +292,14 @@ keepalived가 알아채고(2초 간격 점검 두 번 실패) 주소를 옮기�
 - **둘 다 업그레이드합니다.** 두 서버에 같은 이미지 태그를 씁니다. 데이터베이스는 그것을 여는
   버전이 마이그레이션하므로, 새 버전 주 서버의 데이터베이스가 이전 버전 대기 서버로 가지 않게
   업그레이드하는 동안 타이머를 멈추세요.
-- **인증서는 양쪽에서 갱신됩니다.** 각 Corvus가 Let's Encrypt 인증서를 갱신하고, 대기 서버가
-  갱신한 것은 다음 복사 때 주 서버의 것으로 바뀝니다. DNS-01에서는 둘이 같은 DNS 인증 정보를
-  씁니다.
+- **인증서는 양쪽에서 갱신되며, 대기 서버에서는 실패할 수 있습니다.** 각 Corvus가 Let's Encrypt
+  갱신을 따로 시작합니다. HTTP-01에서는 챌린지 토큰이 주문한 인스턴스의 메모리에만 있고 Let's
+  Encrypt는 가상 IP를 통해 주 서버에 닿으므로, 대기 서버가 시작한 갱신은 실패합니다(알림 채널이
+  꺼져 있어 알림은 가지 않습니다). DNS-01에서는 대기 서버가 중복 인증서를 하나 더 받을 수
+  있습니다. 어느 경우든 다음 복사 때 주 서버의 인증서로 바뀝니다.
+- **대기 서버는 설정이 바뀔 때보다 자주 다시 시작됩니다.** 매시간 IP 목록 확인과 콘솔 로그인도
+  데이터베이스를 바꾸므로, 그때마다 다음 복사에서 대기 서버가 다시 시작됩니다. 그동안 서비스는
+  하지 않지만, 그 몇 초 동안은 장애 조치를 넘겨받을 수 없습니다.
 - **서버마다 따로 유지되는 상태.** IP 차단은 데이터베이스에 있어 함께 복사되지만, 장애 조치
   직전 몇 분 사이에 생긴 차단은 빠질 수 있습니다. 아직 차단으로 이어지지 않은 차단 카운터, 접속
   대기열, 실시간 트래픽, 트래픽 통계, 요청 로그는 복사하지 않습니다. 장애 조치 뒤 대기 서버는
