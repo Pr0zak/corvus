@@ -181,12 +181,18 @@ func droppedAdvancedWarning(uploadMB, timeoutS *int) string {
 // at that level (NPM configurations that replace the proxied location set them there); a
 // value in "location /" wins, as it does in nginx for every request it handles.
 //
+// Corvus writes both settings for the whole host, so they also reach the host's other
+// locations. With otherLocations (the host has imported custom locations), a value from
+// "location /" is kept only as far as it does not tighten them: the upload limit becomes
+// the larger of the "location /" limit and the limit those locations had in NPM (the
+// snippet's own level, or NPM's 2000 MB), and every timeout written anywhere counts.
+//
 // Corvus has one timeout for reading and sending. It is the longer of the two effective
 // NPM timeouts (a timeout not written is nginx's 60 s), so neither gets shorter, and it is
 // kept only when it is longer than defaultTimeoutS, the timeout Corvus would use anyway. A
 // value that is not valid nginx syntax or is outside Corvus's limits keeps nothing for that
 // setting.
-func keptLimits(cfg string, defaultTimeoutS int) (uploadMB, timeoutS *int) {
+func keptLimits(cfg string, defaultTimeoutS int, otherLocations bool) (uploadMB, timeoutS *int) {
 	type vals struct{ size, read, send string }
 	var top, root vals
 	inRoot := false
@@ -225,25 +231,42 @@ func keptLimits(cfg string, defaultTimeoutS int) (uploadMB, timeoutS *int) {
 		}
 		return t
 	}
-	if size := pick(root.size, top.size); size != "" {
+	size := pick(root.size, top.size)
+	if otherLocations && root.size != "" {
+		// the other locations keep what they had in NPM: the snippet's level or NPM's 2000 MB
+		others := pick(top.size, "2000m")
+		if a, ok := nginxSizeMB(root.size); !ok {
+			size = ""
+		} else if b, ok := nginxSizeMB(others); !ok {
+			size = ""
+		} else if a != 0 && (b == 0 || b > a) {
+			size = others
+		}
+	}
+	if size != "" {
 		if mb, ok := nginxSizeMB(size); ok {
 			uploadMB = &mb
 		}
 	}
-	read, send := pick(root.read, top.read), pick(root.send, top.send)
-	if read == "" && send == "" {
-		return uploadMB, nil
+	timeouts := []string{pick(root.read, top.read), pick(root.send, top.send)}
+	if otherLocations {
+		timeouts = []string{root.read, top.read, root.send, top.send}
 	}
 	longest := 60 // nginx's default for a timeout that is not written
-	for _, v := range []string{read, send} {
+	written := false
+	for _, v := range timeouts {
 		if v == "" {
 			continue
 		}
+		written = true
 		s, ok := nginxSeconds(v)
 		if !ok {
 			return uploadMB, nil
 		}
 		longest = max(longest, s)
+	}
+	if !written {
+		return uploadMB, nil
 	}
 	if longest > defaultTimeoutS {
 		timeoutS = &longest
@@ -482,7 +505,7 @@ func Read(ctx context.Context, src Source) (*Snapshot, error) {
 			if h.Websocket {
 				defaultTimeoutS = 3600
 			}
-			h.MaxUploadMB, h.UpstreamTimeoutS = keptLimits(h.AdvancedConfig, defaultTimeoutS)
+			h.MaxUploadMB, h.UpstreamTimeoutS = keptLimits(h.AdvancedConfig, defaultTimeoutS, len(h.CustomLocations) > 0)
 			h.Warnings = append(h.Warnings, droppedAdvancedWarning(h.MaxUploadMB, h.UpstreamTimeoutS))
 			h.AdvancedConfig = ""
 		}

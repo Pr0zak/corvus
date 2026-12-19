@@ -286,10 +286,33 @@ func TestKeptLimits(t *testing.T) {
 		if c.ws {
 			def = 3600
 		}
-		u, to := keptLimits(c.cfg, def)
+		u, to := keptLimits(c.cfg, def, false)
 		if ptr(u) != c.upload || ptr(to) != c.timeout {
 			t.Errorf("%q (ws %v): upload %s timeout %s, want %s %s", c.cfg, c.ws, ptr(u), ptr(to), c.upload, c.timeout)
 		}
+	}
+	// With other imported locations, a "location /" value must not tighten them: they had
+	// the snippet's own value or NPM's 2000 MB and 60 s, and Corvus applies one value to all.
+	for _, c := range []struct{ cfg, upload, timeout string }{
+		{"location / { client_max_body_size 5m; }", "2000", "nil"},
+		{"location / { client_max_body_size 4g; }", "4096", "nil"},
+		{"location / { client_max_body_size 0; }", "0", "nil"},
+		{"client_max_body_size 50m; location / { client_max_body_size 5m; }", "50", "nil"},
+		{"client_max_body_size 0; location / { client_max_body_size 5m; }", "0", "nil"},
+		{"client_max_body_size 5m;", "5", "nil"}, // the snippet's level applied to every location in NPM too
+		{"location / { client_max_body_size 5x; }", "nil", "nil"},
+		{"proxy_read_timeout 600s; location / { proxy_read_timeout 100s; }", "nil", "600"},
+		{"location / { proxy_read_timeout 900s; }", "nil", "900"},
+		{"location / { proxy_read_timeout 30s; }", "nil", "nil"},
+	} {
+		u, to := keptLimits(c.cfg, 60, true)
+		if ptr(u) != c.upload || ptr(to) != c.timeout {
+			t.Errorf("%q (other locations): upload %s timeout %s, want %s %s", c.cfg, ptr(u), ptr(to), c.upload, c.timeout)
+		}
+	}
+	// without other locations the same "location /" values win
+	if u, to := keptLimits("proxy_read_timeout 600s; location / { client_max_body_size 5m; proxy_read_timeout 100s; }", 60, false); ptr(u) != "5" || ptr(to) != "100" {
+		t.Errorf("location / without other locations: upload %s timeout %s", ptr(u), ptr(to))
 	}
 	for _, v := range []string{"", " ", "s", "1x", "1h1h", "999999999999999999999d", "1y", "300 ", " 300s", "\t300s"} {
 		if s, ok := nginxSeconds(v); ok {
@@ -309,7 +332,7 @@ func FuzzKeptLimits(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cfg string) {
-		u, to := keptLimits(cfg, 60)
+		u, to := keptLimits(cfg, 60, len(cfg)%2 == 0)
 		if u != nil && (*u < 0 || *u > validate.MaxUploadMB) {
 			t.Fatalf("upload %d out of range for %q", *u, cfg)
 		}

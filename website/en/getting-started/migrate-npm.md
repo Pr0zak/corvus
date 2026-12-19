@@ -124,8 +124,11 @@ Imported items are deployed right away.
   at its own level or in a `location /` block are read. The size becomes the host's **Maximum
   upload size**. Corvus has one **Upstream timeout** for reading and sending: it is set to the
   longer of the two NPM timeouts (one not set counts as nginx's 60 s) when that is longer than what
-  Corvus uses anyway (60 s, or 1 hour with WebSocket support). Values that are not valid nginx syntax
-  or are outside Corvus's limits are not kept.
+  Corvus uses anyway (60 s, or 1 hour with WebSocket support). Both settings apply to the whole
+  host, so when it also has custom locations, a value from `location /` is used only as far as it
+  does not tighten them: they keep at least the upload limit and timeouts they had in NPM (the
+  configuration's own level, or NPM's 2000 MB and 60 s). Values that are not valid nginx syntax or
+  are outside Corvus's limits are not kept.
 - **Own locations:** in NPM, the locations in a host's advanced configuration (including its own
   `location /`) did not get its access list. In Corvus the host's password protection, rate limit and
   access queue also apply to them (see the advanced nginx config in

@@ -330,6 +330,9 @@ INSERT INTO proxy_host VALUES (3, '["plain.example.com"]', 'http', 'p', 80, 0, 0
   'proxy_set_header X-Real-IP $server;', '[]', 0);
 INSERT INTO proxy_host VALUES (4, '["ws.example.com"]', 'http', 'w', 80, 0, 0, 0, 0, 1, 0, 1,
   'location / { client_max_body_size 8m; proxy_read_timeout 7200s; proxy_pass $forward_scheme://$server:$port; }', '[]', 0);
+INSERT INTO proxy_host VALUES (5, '["loc.example.com"]', 'http', 'l', 80, 0, 0, 0, 0, 0, 0, 1,
+  'location / { client_max_body_size 8m; proxy_pass $forward_scheme://$server:$port; }',
+  '[{"path":"/upload","forward_scheme":"http","forward_host":"up","forward_port":8080}]', 0);
 `)
 	e.s.NPMImportDir = root
 	code, m := e.call("POST", "/api/import/npm/preview", map[string]any{})
@@ -354,7 +357,8 @@ INSERT INTO proxy_host VALUES (4, '["ws.example.com"]', 'http', 'w', 80, 0, 0, 0
 		t.Fatalf("preview warnings: %v", warnings)
 	}
 	// an unlimited upload (0) is sent, not left out
-	if fields["files.example.com"] != "0 3600" || fields["app.example.com"] != "64 300" || fields["plain.example.com"] != "<nil> <nil>" {
+	if fields["files.example.com"] != "0 3600" || fields["app.example.com"] != "64 300" || fields["plain.example.com"] != "<nil> <nil>" ||
+		fields["loc.example.com"] != "2000 <nil>" {
 		t.Fatalf("preview fields: %v", fields)
 	}
 	if code, m := e.call("POST", "/api/import/npm/apply", map[string]any{}); code != 200 {
@@ -377,6 +381,8 @@ INSERT INTO proxy_host VALUES (4, '["ws.example.com"]', 'http', 'w', 80, 0, 0, 0
 		// nothing to keep: NPM's global 2000 MB limit, Corvus's default timeout
 		"plain.example.com": `upload=2000 timeout=nil advanced=""`,
 		"ws.example.com":    `upload=8 timeout=7200 advanced=""`,
+		// its /upload location had NPM's 2000 MB: the "location /" limit must not reach it
+		"loc.example.com": `upload=2000 timeout=nil advanced=""`,
 	}
 	for d, w := range want {
 		if got[d] != w {
